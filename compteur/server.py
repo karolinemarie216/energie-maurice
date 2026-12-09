@@ -1,0 +1,142 @@
+"""Read-only experimental Smart Life bridge. No tenant data or unencrypted token persisted."""
+import base64, hashlib, hmac, io, json, logging, math, os, re, threading, time
+from collections import deque
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+from cryptography.fernet import Fernet, InvalidToken
+import qrcode
+
+logging.disable(logging.CRITICAL)
+ORIGIN = 'https://energie-maurice.onrender.com'
+CLIENT_ID = 'HA_3y9q4ak7g4ephrvke'
+SCHEMA = 'haauthorize'
+PRODUCT = 'SYS-Wi-Fi Smart Meter'
+FIELD = 'forward_energy_total'
+TOKEN_FIELDS = ('t','uid','expire_time','access_token','refresh_token')
+LOCK = threading.Lock()
+LIMITS = {'/pair/start': (6, 300), '/pair/poll': (90, 300), '/meter/read': (30, 60)}
+HITS = {k:deque() for k in LIMITS}
+class Problem(Exception):
+    def __init__(self, msg, status=400): self.msg,self.status=msg,status
+
+def cipher():
+    key=os.environ.get('EM_MASTER_KEY','')
+    if len(key)<32: raise Problem('Service non configuré.',503)
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()))
+def seal(obj): return cipher().encrypt(json.dumps(obj,separators=(',',':')).encode()).decode()
+def unseal(token,kind,ttl=None):
+    if not isinstance(token,str) or len(token)>16000: raise Problem('Session invalide.',401)
+    try:
+        obj=json.loads(cipher().decrypt(token.encode(),ttl=ttl))
+        if obj['kind']!=kind: raise ValueError()
+        return obj
+    except (InvalidToken,ValueError,KeyError,TypeError): raise Problem('Session expirée ou invalide. Reconnectez Smart Life.',401)
+def sdk():
+    from tuya_sharing import LoginControl,Manager
+    import tuya_sharing.customerapi as ca,tuya_sharing.user as u
+    ca.DEFAULT_TIMEOUT=u.DEFAULT_TIMEOUT=10
+    return LoginControl,Manager
+
+def endpoint_url(value):
+    p=urlsplit(value); host=p.hostname or ''
+    if p.scheme!='https' or p.username or p.password or p.port not in (None,443) or p.path not in ('','/') or p.query or p.fragment or not any(host.endswith('.'+d) for d in ('iotbing.com','tuyaeu.com','tuyaus.com','tuyacn.com','tuyain.com','tuya.com')):
+        raise Problem('Adresse Tuya non reconnue.',502)
+    return 'https://'+host
+
+def start(data):
+    cipher(); secret=os.environ.get('EM_SETUP_CODE','')
+    if len(secret)<20: raise Problem('Service non configuré.',503)
+    code=data.get('userCode'); supplied=data.get('setupCode')
+    if not isinstance(supplied,str) or not hmac.compare_digest(supplied.encode(),secret.encode()): raise Problem('Code de configuration incorrect.',403)
+    if data.get('consent') is not True: raise Problem('Consentement nécessaire.')
+    if not isinstance(code,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',code): raise Problem('Code utilisateur invalide.')
+    login,_=sdk(); reply=login().qr_code(CLIENT_ID,SCHEMA,code)
+    if not reply.get('success'): raise Problem('Tuya a refusé la génération du QR.',502)
+    token=reply['result']['qrcode']; buf=io.BytesIO(); qrcode.make('smartlife--qrLogin?token='+token).save(buf,format='PNG')
+    return {'ticket':seal({'kind':'pair','code':code,'qr':token}),'qr':'data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode(),'seconds':180}
+
+class TokenSink:
+    def __init__(self, session): self.session=session
+    def update_token(self, token_info): self.session['token']={k:token_info[k] for k in TOKEN_FIELDS}
+
+def manager(session):
+    _,Manager=sdk()
+    return Manager(CLIENT_ID,session['code'],session['terminal'],endpoint_url(session['endpoint']),session['token'],TokenSink(session))
+
+def reading(device):
+    raw=device.status.get(FIELD); spec=device.status_range.get(FIELD)
+    if not spec: raise Problem('Index cumulé absent.',422)
+    meta=json.loads(spec.values) if isinstance(spec.values,str) else spec.values
+    unit=str(meta.get('unit','')).lower().replace('·','').replace(' ','').replace('⋅','')
+    if unit!='kwh' or meta.get('scale')!=2 or getattr(spec,'report_type',None)!='minux' or type(raw) not in (int,float) or not math.isfinite(raw) or raw<0:
+        raise Problem('Format du compteur différent du diagnostic validé.',422)
+    stamp=getattr(device,'update_time',None)
+    if type(stamp) not in (int,float) or not math.isfinite(stamp): stamp=None
+    elif stamp>10**12: stamp/=1000
+    now=time.time(); age=now-stamp if stamp is not None else None
+    if age is not None and not -300<=age<10**9: age=None;stamp=None
+    return {'index':raw/100,'online':bool(device.online),'fresh':bool(device.online and age is not None and -300<=age<=3600),'deviceUpdatedAt':datetime.fromtimestamp(stamp,timezone.utc).isoformat() if stamp is not None else None,'retrievedAt':datetime.fromtimestamp(now,timezone.utc).isoformat(),'code':FIELD,'product':PRODUCT}
+
+def poll(data):
+    p=unseal(data.get('ticket'),'pair',180)
+    Login,_=sdk(); ok,info=Login().login_result(p['qr'],CLIENT_ID,p['code'])
+    if not ok: return {'pending':True}
+    session={'kind':'meter','code':p['code'],'endpoint':endpoint_url(info.get('endpoint') or info.get('end_point') or ''),'terminal':info['terminal_id'],'token':{k:info[k] for k in TOKEN_FIELDS}}
+    m=manager(session)
+    try:
+        m.update_device_cache()
+        devices=[d for d in m.device_map.values() if getattr(d,'product_name',None)==PRODUCT and FIELD in d.status]
+        if len(devices)!=1: raise Problem('Le compteur attendu doit être présent une seule fois dans Smart Life.',422)
+        d=devices[0]; sample=reading(d);session['device']=d.id
+        return {'pending':False,'session':seal(session),'reading':sample}
+    finally: m.customer_api.session.close()
+
+def read(data):
+    session=unseal(data.get('session'),'meter');m=manager(session)
+    try:
+        devices=m.device_repository.query_devices_by_ids([session['device']]);d=next((x for x in devices if x.id==session['device'] and getattr(x,'product_name',None)==PRODUCT),None)
+        if d is None: raise Problem('Compteur non trouvé.',422)
+        return {'session':seal(session),'reading':reading(d)}
+    except Problem as e: return {'error':e.msg,'session':seal(session)}
+    except Exception: return {'error':'Lecture Tuya indisponible. Réessayez ou reconnectez Smart Life.','session':seal(session)}
+    finally: m.customer_api.session.close()
+
+ROUTES={'/pair/start':start,'/pair/poll':poll,'/meter/read':read}
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def reply(self,status,obj=None):
+        payload=json.dumps(obj,ensure_ascii=False).encode() if obj is not None else b''
+        self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('Vary','Origin');self.send_header('Content-Length',str(len(payload)))
+        if self.headers.get('Origin')==ORIGIN:
+            self.send_header('Access-Control-Allow-Origin',ORIGIN);self.send_header('Access-Control-Allow-Methods','POST, OPTIONS');self.send_header('Access-Control-Allow-Headers','Content-Type')
+        self.end_headers();self.wfile.write(payload)
+    def do_GET(self):
+        if self.path=='/health': self.reply(200,{'status':'ok','version':'V008'})
+        else: self.reply(404,{'error':'Introuvable.'})
+    def do_OPTIONS(self): self.reply(204 if self.headers.get('Origin')==ORIGIN and self.path in ROUTES else 403)
+    def do_POST(self):
+        try:
+            if self.headers.get('Origin')!=ORIGIN: raise Problem('Origine non autorisée.',403)
+            if self.path not in ROUTES: raise Problem('Introuvable.',404)
+            if self.headers.get('Content-Type','').split(';')[0]!='application/json': raise Problem('Format incorrect.',415)
+            n=int(self.headers.get('Content-Length','0'))
+            if not 0<n<=20000: raise Problem('Requête invalide.',413)
+            data=json.loads(self.rfile.read(n))
+            if not isinstance(data,dict): raise Problem('Requête invalide.')
+            if not LOCK.acquire(timeout=2): raise Problem('Une lecture est déjà en cours. Réessayez.',429)
+            try:
+                hits=HITS[self.path];count,period=LIMITS[self.path];now=time.monotonic()
+                while hits and now-hits[0]>period: hits.popleft()
+                if len(hits)>=count: raise Problem('Trop de tentatives. Réessayez plus tard.',429)
+                hits.append(now);result=ROUTES[self.path](data)
+            finally: LOCK.release()
+            self.reply(200,result)
+        except Problem as e: self.reply(e.status,{'error':e.msg})
+        except (ValueError,TypeError): self.reply(400,{'error':'Requête ou réponse Tuya invalide.'})
+        except Exception: self.reply(502,{'error':'Service Smart Life indisponible. Réessayez.'})
+
+if __name__=='__main__':
+    cipher()
+    if len(os.environ.get('EM_SETUP_CODE',''))<20: raise SystemExit('EM_SETUP_CODE absent')
+    ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','10000'))),Handler).serve_forever()

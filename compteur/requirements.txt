@@ -1,0 +1,3 @@
+tuya-device-sharing-sdk==0.2.14
+qrcode[pil]==8.2
+cryptography>=44,<49
