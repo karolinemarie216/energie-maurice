@@ -1,0 +1,9 @@
+ÉNERGIE MAURICE V003 — Application web mobile (PWA)
+
+Le site doit être publié en HTTPS sur Render. Déposer les fichiers du dossier dans un dépôt Git accessible à Render, puis créer un site statique avec dossier de publication « . » et commande de build vide ou « true ». Ne pas transmettre de données personnelles dans le dépôt. Sur iPhone : ouvrir le lien HTTPS dans Safari, Partager, Sur l'écran d'accueil.
+
+La première utilisation nécessite la saisie du tarif du kWh (MUR) et du taux EUR/MUR. Un seul séjour peut être actif pour ce compteur. Relevés cumulatifs saisis manuellement. Les tarifs et taux sont conservés dans le décompte validé. Le bouton de partage individuel utilise le menu de partage du système si disponible, avec texte à copier en secours. Export TXT et impression/PDF individuelle. Le PDF dépend de la fonction d'impression du navigateur.
+
+Aucune liaison Smart Life automatique, aucun appel d'API et aucun envoi de données au serveur. Consulter le taux via le lien Banque de Maurice puis le saisir manuellement. Les dossiers sont conservés dans le stockage local du navigateur ; exporter régulièrement la sauvegarde JSON vers un lieu privé. La suppression des données Safari peut effacer les dossiers. Ne pas utiliser de données réelles avant validation iPhone.
+
+Contrôles effectués : Chromium avec écran simulé mobile et stockage simulé : arrivée, refus d'un deuxième séjour actif, refus d'un index inférieur, calcul 20 kWh × 8,50 MUR = 170 MUR / 50 = 3,40 EUR, conservation de ce taux après modification, partage en mode secours, export TXT, sauvegarde JSON. Le serveur local n'était pas accessible dans l'environnement de test : cache hors connexion et installation PWA sur iPhone non validés. Publication non effectuée.
