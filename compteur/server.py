@@ -26,7 +26,7 @@ def cipher():
     return Fernet(base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()))
 def seal(obj): return cipher().encrypt(json.dumps(obj,separators=(',',':')).encode()).decode()
 def unseal(token,kind,ttl=None):
-    if not isinstance(token,str) or len(token)>16000: raise Problem('Session invalide.',401)
+    if not isinstance(token,str) or len(token)>32000: raise Problem('Session invalide.',401)
     try:
         obj=json.loads(cipher().decrypt(token.encode(),ttl=ttl))
         if obj['kind']!=kind: raise ValueError()
@@ -102,7 +102,70 @@ def read(data):
     except Exception: return {'error':'Lecture Tuya indisponible. Réessayez ou reconnectez Smart Life.','session':seal(session)}
     finally: m.customer_api.session.close()
 
-ROUTES={'/pair/start':start,'/pair/poll':poll,'/meter/read':read}
+# Single private household; live shared state is encrypted and backed up by clients.
+# Free Render storage is ephemeral: clients can restore the newest sealed backup.
+SHARED = None
+
+def grant_proof():
+    return hmac.new(os.environ['EM_MASTER_KEY'].encode(), ('shared-v9:'+os.environ['EM_SETUP_CODE']).encode(), hashlib.sha256).hexdigest()
+def issue_grant(): return seal({'kind':'grant-v9','proof':grant_proof()})
+def authorize(data):
+    obj=unseal(data.get('grant'),'grant-v9')
+    if not hmac.compare_digest(obj.get('proof',''),grant_proof()): raise Problem('Accès privé expiré. Saisissez le code privé.',403)
+def check_setup(data):
+    supplied=data.get('setupCode');secret=os.environ.get('EM_SETUP_CODE','')
+    if not isinstance(supplied,str) or len(secret)<20 or not hmac.compare_digest(supplied.encode(),secret.encode()): raise Problem('Code privé incorrect.',403)
+def unpack_backup(token):
+    obj=unseal(token,'shared-v9')
+    if type(obj.get('revision')) is not int or type(obj.get('checked')) is not bool: raise Problem('Sauvegarde invalide.',422)
+    unseal(obj.get('meter'),'meter')
+    return obj
+
+def restore(backup=None):
+    global SHARED
+    if backup:
+        incoming=unpack_backup(backup)
+        if SHARED is None or incoming['revision']>SHARED['revision']: SHARED=incoming
+    return SHARED
+
+def save_shared(meter,checked,sample=None):
+    global SHARED
+    unseal(meter,'meter')
+    SHARED={'kind':'shared-v9','revision':max(time.time_ns(),(SHARED or {}).get('revision',0)+1),'meter':meter,'checked':bool(checked),'sample':sample}
+    return shared_reply()
+def shared_reply():
+    if SHARED is None: return {'connected':False}
+    return {'connected':True,'backup':seal(SHARED),'checked':SHARED['checked'],'reading':SHARED.get('sample')}
+def shared_connect(data):
+    check_setup(data);restore(data.get('backup'))
+    if SHARED is None and data.get('legacySession'):
+        # V008 local authorization, already encrypted with this server key.
+        save_shared(data['legacySession'],False)
+    return dict(shared_reply(),grant=issue_grant())
+def shared_status(data):
+    authorize(data);restore(data.get('backup'));return shared_reply()
+def shared_start(data):
+    authorize(data);return start(dict(data,setupCode=os.environ['EM_SETUP_CODE']))
+def shared_poll(data):
+    authorize(data);restore(data.get('backup'));result=poll(data)
+    if result.get('pending'): return {'pending':True}
+    return dict(save_shared(result['session'],False,result['reading']),pending=False)
+def shared_read(data):
+    authorize(data);restore(data.get('backup'))
+    if SHARED is None: raise Problem('Connexion partagée absente. Importez la sauvegarde du PC.',409)
+    result=read({'session':SHARED['meter']})
+    # Persist refreshed tokens even if the reading itself failed.
+    response=save_shared(result['session'],SHARED['checked'],result.get('reading') or SHARED.get('sample'))
+    if result.get('error'): response['error']=result['error']
+    return response
+
+def shared_confirm(data):
+    authorize(data);restore(data.get('backup'))
+    if SHARED is None or SHARED.get('sample') is None: raise Problem('Effectuez d’abord une lecture pour comparer l’index.',409)
+    return save_shared(SHARED['meter'],True,SHARED['sample'])
+
+ROUTES={'/pair/start':start,'/pair/poll':poll,'/meter/read':read,'/shared/connect':shared_connect,'/shared/status':shared_status,'/shared/start':shared_start,'/shared/poll':shared_poll,'/shared/read':shared_read,'/shared/confirm':shared_confirm}
+for route,limit in {'/shared/connect':(8,300),'/shared/status':(40,60),'/shared/start':(6,300),'/shared/poll':(90,300),'/shared/read':(40,60),'/shared/confirm':(10,60)}.items(): LIMITS[route]=limit;HITS[route]=deque()
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def reply(self,status,obj=None):
@@ -112,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Origin',ORIGIN);self.send_header('Access-Control-Allow-Methods','POST, OPTIONS');self.send_header('Access-Control-Allow-Headers','Content-Type')
         self.end_headers();self.wfile.write(payload)
     def do_GET(self):
-        if self.path=='/health': self.reply(200,{'status':'ok','version':'V008'})
+        if self.path=='/health': self.reply(200,{'status':'ok','version':'V009'})
         else: self.reply(404,{'error':'Introuvable.'})
     def do_OPTIONS(self): self.reply(204 if self.headers.get('Origin')==ORIGIN and self.path in ROUTES else 403)
     def do_POST(self):
@@ -121,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path not in ROUTES: raise Problem('Introuvable.',404)
             if self.headers.get('Content-Type','').split(';')[0]!='application/json': raise Problem('Format incorrect.',415)
             n=int(self.headers.get('Content-Length','0'))
-            if not 0<n<=20000: raise Problem('Requête invalide.',413)
+            if not 0<n<=40000: raise Problem('Requête invalide.',413)
             data=json.loads(self.rfile.read(n))
             if not isinstance(data,dict): raise Problem('Requête invalide.')
             if not LOCK.acquire(timeout=2): raise Problem('Une lecture est déjà en cours. Réessayez.',429)
