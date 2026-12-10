@@ -60,9 +60,76 @@ class TokenSink:
     def __init__(self, session): self.session=session
     def update_token(self, token_info): self.session['token']={k:token_info[k] for k in TOKEN_FIELDS}
 
+def refresh_customer_api(api, token_type, now_ms=None):
+    """Refresh one synchronous SDK instance (no MQTT or concurrent callers)."""
+    if api.refresh_token:
+        return
+    now = int(time.time()*1000) if now_ms is None else now_ms
+    old = api.token_info
+    if old.expire_time - 30*60*1000 > now:
+        return
+    if not old.refresh_token:
+        raise Problem('Autorisation Smart Life expirée.',401)
+    api.refresh_token = True
+    access = old.access_token
+    try:
+        # Tuya SDK 0.2.14: never sign the refresh with an expired X-token.
+        # See tuya/tuya-device-sharing-sdk PRs 74 and 82.
+        old.access_token = ''
+        response = api.get('/v1.0/m/token/' + old.refresh_token)
+        if not isinstance(response,dict) or not response.get('success'):
+            raise Problem('Connexion au compteur momentanément indisponible.',502)
+        result = response['result']
+        info = {'t':response['t'],'expire_time':result['expireTime'],'uid':result['uid'],
+                'access_token':result['accessToken'],'refresh_token':result['refreshToken']}
+        if not info['access_token'] or not info['refresh_token'] or info['expire_time']<=0:
+            raise Problem('Réponse de connexion invalide.',502)
+        new = token_type(info)
+        if api.token_listener is not None:
+            api.token_listener.update_token(info)
+        api.token_info = new
+        if now_ms is None:
+            print('V012: Tuya authorization renewed',flush=True)
+    finally:
+        old.access_token = access
+        api.refresh_token = False
+
+def refresh_selftest():
+    from types import SimpleNamespace
+    class TestApi:
+        refresh_token=False
+        def __init__(self, expiry, fail=False):
+            self.token_info=SimpleNamespace(expire_time=expiry,access_token='test-access',refresh_token='test-refresh')
+            self.calls=0
+            self.fail=fail
+            self.saved=None
+            self.token_listener=SimpleNamespace(update_token=lambda info:setattr(self,'saved',info))
+        def get(self,path):
+            self.calls+=1
+            assert path=='/v1.0/m/token/test-refresh' and self.token_info.access_token=='' and self.refresh_token
+            refresh_customer_api(self, token_type, 1000000)
+            if self.fail: raise RuntimeError('simulated outage')
+            return {'success':True,'t':1000000,'result':{'expireTime':7200,'uid':'test','accessToken':'new-access','refreshToken':'new-refresh'}}
+    def token_type(info):
+        return SimpleNamespace(expire_time=info['t']+info['expire_time']*1000,access_token=info['access_token'],refresh_token=info['refresh_token'])
+    good=TestApi(10000000);refresh_customer_api(good,token_type,1000000);assert good.calls==0
+    expired=TestApi(999999);refresh_customer_api(expired,token_type,1000000)
+    assert expired.calls==1 and expired.saved['refresh_token']=='new-refresh' and expired.token_info.access_token=='new-access' and not expired.refresh_token
+    early=TestApi(1000000+10*60*1000);refresh_customer_api(early,token_type,1000000);assert early.calls==1
+    bad=TestApi(999999,True)
+    try: refresh_customer_api(bad,token_type,1000000)
+    except RuntimeError: pass
+    else: raise AssertionError('Expected simulated refresh failure')
+    assert bad.token_info.access_token=='test-access' and bad.saved is None and not bad.refresh_token
+    print('V012: refresh self-test OK',flush=True)
+
 def manager(session):
     _,Manager=sdk()
-    return Manager(CLIENT_ID,session['code'],session['terminal'],endpoint_url(session['endpoint']),session['token'],TokenSink(session))
+    from tuya_sharing.customerapi import CustomerTokenInfo
+    m=Manager(CLIENT_ID,session['code'],session['terminal'],endpoint_url(session['endpoint']),session['token'],TokenSink(session))
+    api=m.customer_api
+    api.refresh_access_token_if_need=lambda: refresh_customer_api(api,CustomerTokenInfo)
+    return m
 
 def reading(device):
     raw=device.status.get(FIELD); spec=device.status_range.get(FIELD)
@@ -99,7 +166,13 @@ def read(data):
         if d is None: raise Problem('Compteur non trouvé.',422)
         return {'session':seal(session),'reading':reading(d)}
     except Problem as e: return {'error':e.msg,'session':seal(session)}
-    except Exception: return {'error':'Lecture Tuya indisponible. Réessayez ou reconnectez Smart Life.','session':seal(session)}
+    except Exception as e:
+        # Only class and numeric code; never log tokens, URL, or customer data.
+        code=str(getattr(e,'error_code',''))
+        safe_code=code if re.fullmatch(r'-?\d{1,12}',code) else 'unknown'
+        print('V012: meter read failed: '+type(e).__name__+' code='+safe_code,flush=True)
+        msg='Autorisation Smart Life expirée. Une nouvelle autorisation peut être nécessaire.' if code=='1010' else 'Lecture du compteur momentanément indisponible. Réessayez.'
+        return {'error':msg,'session':seal(session)}
     finally: m.customer_api.session.close()
 
 # Single private household; live shared state is encrypted and backed up by clients.
@@ -155,7 +228,11 @@ def shared_read(data):
     if SHARED is None: raise Problem('Connexion partagée absente. Importez la sauvegarde du PC.',409)
     result=read({'session':SHARED['meter']})
     # Persist refreshed tokens even if the reading itself failed.
-    response=save_shared(result['session'],SHARED['checked'],result.get('reading') or SHARED.get('sample'))
+    # Do not promote an old backup following an unsuccessful read.
+    if result.get('error') and unseal(result['session'],'meter')==unseal(SHARED['meter'],'meter'):
+        response=shared_reply()
+    else:
+        response=save_shared(result['session'],SHARED['checked'],result.get('reading') or SHARED.get('sample'))
     if result.get('error'): response['error']=result['error']
     return response
 
@@ -175,7 +252,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Origin',ORIGIN);self.send_header('Access-Control-Allow-Methods','POST, OPTIONS');self.send_header('Access-Control-Allow-Headers','Content-Type')
         self.end_headers();self.wfile.write(payload)
     def do_GET(self):
-        if self.path=='/health': self.reply(200,{'status':'ok','version':'V009'})
+        if self.path=='/health': self.reply(200,{'status':'ok','version':'V012'})
         else: self.reply(404,{'error':'Introuvable.'})
     def do_OPTIONS(self): self.reply(204 if self.headers.get('Origin')==ORIGIN and self.path in ROUTES else 403)
     def do_POST(self):
@@ -200,6 +277,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception: self.reply(502,{'error':'Service Smart Life indisponible. Réessayez.'})
 
 if __name__=='__main__':
+    refresh_selftest()
     cipher()
     if len(os.environ.get('EM_SETUP_CODE',''))<20: raise SystemExit('EM_SETUP_CODE absent')
     ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','10000'))),Handler).serve_forever()
