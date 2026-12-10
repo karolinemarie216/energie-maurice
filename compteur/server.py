@@ -60,16 +60,19 @@ class TokenSink:
     def __init__(self, session): self.session=session
     def update_token(self, token_info): self.session['token']={k:token_info[k] for k in TOKEN_FIELDS}
 
-def refresh_customer_api(api, token_type, now_ms=None):
+def refresh_customer_api(api, token_type, now_ms=None, force=False):
     """Refresh one synchronous SDK instance (no MQTT or concurrent callers)."""
     if api.refresh_token:
         return
     now = int(time.time()*1000) if now_ms is None else now_ms
     old = api.token_info
-    if old.expire_time - 30*60*1000 > now:
+    if getattr(api, "_em_refresh_attempted", False):
+        return
+    if not force and old.expire_time - 30*60*1000 > now:
         return
     if not old.refresh_token:
         raise Problem('Autorisation Smart Life expirée.',401)
+    api._em_refresh_attempted = True
     api.refresh_token = True
     access = old.access_token
     try:
@@ -89,7 +92,7 @@ def refresh_customer_api(api, token_type, now_ms=None):
             api.token_listener.update_token(info)
         api.token_info = new
         if now_ms is None:
-            print('V012: Tuya authorization renewed',flush=True)
+            print('V013: Tuya authorization renewed',flush=True)
     finally:
         old.access_token = access
         api.refresh_token = False
@@ -121,7 +124,7 @@ def refresh_selftest():
     except RuntimeError: pass
     else: raise AssertionError('Expected simulated refresh failure')
     assert bad.token_info.access_token=='test-access' and bad.saved is None and not bad.refresh_token
-    print('V012: refresh self-test OK',flush=True)
+    print('V013: refresh self-test OK',flush=True)
 
 def manager(session):
     _,Manager=sdk()
@@ -159,10 +162,21 @@ def poll(data):
         return {'pending':False,'session':seal(session),'reading':sample}
     finally: m.customer_api.session.close()
 
+def query_with_recovery(m, device_id):
+    api = m.customer_api
+    try:
+        return m.device_repository.query_devices_by_ids([device_id])
+    except Exception as e:
+        if str(getattr(e, 'error_code', '')) != '1010' or getattr(api, '_em_refresh_attempted', False):
+            raise
+        print('V013: access token rejected; attempting authorized refresh', flush=True)
+        refresh_customer_api(api, type(api.token_info), force=True)
+        return m.device_repository.query_devices_by_ids([device_id])
+
 def read(data):
     session=unseal(data.get('session'),'meter');m=manager(session)
     try:
-        devices=m.device_repository.query_devices_by_ids([session['device']]);d=next((x for x in devices if x.id==session['device'] and getattr(x,'product_name',None)==PRODUCT),None)
+        devices=query_with_recovery(m,session['device']);d=next((x for x in devices if x.id==session['device'] and getattr(x,'product_name',None)==PRODUCT),None)
         if d is None: raise Problem('Compteur non trouvé.',422)
         return {'session':seal(session),'reading':reading(d)}
     except Problem as e: return {'error':e.msg,'session':seal(session)}
@@ -170,7 +184,7 @@ def read(data):
         # Only class and numeric code; never log tokens, URL, or customer data.
         code=str(getattr(e,'error_code',''))
         safe_code=code if re.fullmatch(r'-?\d{1,12}',code) else 'unknown'
-        print('V012: meter read failed: '+type(e).__name__+' code='+safe_code,flush=True)
+        print('V013: meter read failed: '+type(e).__name__+' code='+safe_code,flush=True)
         msg='Autorisation Smart Life expirée. Une nouvelle autorisation peut être nécessaire.' if code=='1010' else 'Lecture du compteur momentanément indisponible. Réessayez.'
         return {'error':msg,'session':seal(session)}
     finally: m.customer_api.session.close()
@@ -252,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Origin',ORIGIN);self.send_header('Access-Control-Allow-Methods','POST, OPTIONS');self.send_header('Access-Control-Allow-Headers','Content-Type')
         self.end_headers();self.wfile.write(payload)
     def do_GET(self):
-        if self.path=='/health': self.reply(200,{'status':'ok','version':'V012'})
+        if self.path=='/health': self.reply(200,{'status':'ok','version':'V013'})
         else: self.reply(404,{'error':'Introuvable.'})
     def do_OPTIONS(self): self.reply(204 if self.headers.get('Origin')==ORIGIN and self.path in ROUTES else 403)
     def do_POST(self):

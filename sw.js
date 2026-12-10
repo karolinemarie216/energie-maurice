@@ -1,4 +1,4 @@
-const CACHE='energie-maurice-v012-1';
+const CACHE='energie-maurice-v013-1';
 const ROOT=new URL('./',self.registration.scope).href;
 const PAGE=new URL('index.html',ROOT).href;
 const ASSETS=['manifest.webmanifest','icon-180.png','icon-192.png','icon-512.png'].map(p=>new URL(p,ROOT).href);
