@@ -223,14 +223,85 @@ def save_shared(meter,checked,sample=None):
 def shared_reply():
     if SHARED is None: return {'connected':False}
     return {'connected':True,'backup':seal(SHARED),'checked':SHARED['checked'],'reading':SHARED.get('sample')}
+# V014: outbound, read-only Home Assistant bridge. No HA access token.
+HA_SAMPLE = None
+HA_RECEIVED = 0.0
+HA_CONTEXT = b'energie-maurice-ha-v014'
+
+def make_ha_sample(data, now):
+    if type(data.get('online')) is not bool:
+        raise Problem('Mesure invalide.',422)
+    if not data['online']:
+        return None
+    index=data.get('index')
+    if type(index) not in (int,float) or not math.isfinite(index) or index<0:
+        raise Problem('Index invalide.',422)
+    try:
+        reported=datetime.fromisoformat(data['reportedAt'])
+        if reported.tzinfo is None: raise ValueError()
+        age=now-reported.timestamp()
+        if not -300<=age<1e9: raise ValueError()
+    except (KeyError,ValueError,TypeError,OverflowError):
+        raise Problem('Date de mesure invalide.',422)
+    return {'index':index,'online':True,'fresh':age<=3600,
+            'deviceUpdatedAt':reported.astimezone(timezone.utc).isoformat(),
+            'retrievedAt':datetime.fromtimestamp(now,timezone.utc).isoformat(),
+            'code':FIELD,'product':PRODUCT}
+
+def ha_push(data):
+    global HA_SAMPLE,HA_RECEIVED
+    secret=os.environ.get('EM_SETUP_CODE','')
+    key=data.get('key')
+    if len(secret)<20 or not isinstance(key,str) or not hmac.compare_digest(
+        key,hmac.new(secret.encode(),HA_CONTEXT,hashlib.sha256).hexdigest()):
+        raise Problem('Accès refusé.',403)
+    now=time.time()
+    sample=make_ha_sample(data,now)
+    HA_SAMPLE=sample
+    HA_RECEIVED=now
+    return {'ok':True}
+
+def ha_reply(reading=False):
+    if not HA_RECEIVED:
+        return None
+    now=time.time()
+    sample=dict(HA_SAMPLE) if HA_SAMPLE is not None and 0<=now-HA_RECEIVED<=150 else None
+    if sample is not None:
+        age=now-datetime.fromisoformat(sample['deviceUpdatedAt']).timestamp()
+        sample['fresh']=-300<=age<=3600
+    reply={'connected':True,'checked':True,'ha':True,'reading':sample}
+    if reading and sample is None:
+        reply['error']='Compteur indisponible. Réessayez ou saisissez le relevé.'
+    return reply
+
+def ha_selftest():
+    now=1800000000
+    good={'online':True,'index':123.45,'reportedAt':datetime.fromtimestamp(now-30,timezone.utc).isoformat()}
+    assert make_ha_sample(good,now)['index']==123.45
+    assert make_ha_sample(good,now)['fresh'] is True
+    assert make_ha_sample({'online':False},now) is None
+    assert make_ha_sample(dict(good,reportedAt=datetime.fromtimestamp(now-4000,timezone.utc).isoformat()),now)['fresh'] is False
+    for bad in (-1, float('nan'), True, '123'):
+        try: make_ha_sample(dict(good,index=bad),now)
+        except Problem: pass
+        else: raise AssertionError('Invalid HA index accepted')
+    print('V014: HA sample self-test OK',flush=True)
+
+
 def shared_connect(data):
-    check_setup(data);restore(data.get('backup'))
+    check_setup(data)
+    reply=ha_reply()
+    if reply is not None: return dict(reply,grant=issue_grant())
+    restore(data.get('backup'))
     if SHARED is None and data.get('legacySession'):
         # V008 local authorization, already encrypted with this server key.
         save_shared(data['legacySession'],False)
     return dict(shared_reply(),grant=issue_grant())
 def shared_status(data):
-    authorize(data);restore(data.get('backup'));return shared_reply()
+    authorize(data)
+    reply=ha_reply()
+    if reply is not None: return reply
+    restore(data.get('backup'));return shared_reply()
 def shared_start(data):
     authorize(data);return start(dict(data,setupCode=os.environ['EM_SETUP_CODE']))
 def shared_poll(data):
@@ -238,7 +309,10 @@ def shared_poll(data):
     if result.get('pending'): return {'pending':True}
     return dict(save_shared(result['session'],False,result['reading']),pending=False)
 def shared_read(data):
-    authorize(data);restore(data.get('backup'))
+    authorize(data)
+    reply=ha_reply(True)
+    if reply is not None: return reply
+    restore(data.get('backup'))
     if SHARED is None: raise Problem('Connexion partagée absente. Importez la sauvegarde du PC.',409)
     result=read({'session':SHARED['meter']})
     # Persist refreshed tokens even if the reading itself failed.
@@ -251,12 +325,16 @@ def shared_read(data):
     return response
 
 def shared_confirm(data):
-    authorize(data);restore(data.get('backup'))
+    authorize(data)
+    reply=ha_reply(True)
+    if reply is not None: return reply
+    restore(data.get('backup'))
     if SHARED is None or SHARED.get('sample') is None: raise Problem('Effectuez d’abord une lecture pour comparer l’index.',409)
     return save_shared(SHARED['meter'],True,SHARED['sample'])
 
 ROUTES={'/pair/start':start,'/pair/poll':poll,'/meter/read':read,'/shared/connect':shared_connect,'/shared/status':shared_status,'/shared/start':shared_start,'/shared/poll':shared_poll,'/shared/read':shared_read,'/shared/confirm':shared_confirm}
 for route,limit in {'/shared/connect':(8,300),'/shared/status':(40,60),'/shared/start':(6,300),'/shared/poll':(90,300),'/shared/read':(40,60),'/shared/confirm':(10,60)}.items(): LIMITS[route]=limit;HITS[route]=deque()
+ROUTES['/ha/push']=ha_push;LIMITS['/ha/push']=(12,60);HITS['/ha/push']=deque()
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def reply(self,status,obj=None):
@@ -266,12 +344,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Origin',ORIGIN);self.send_header('Access-Control-Allow-Methods','POST, OPTIONS');self.send_header('Access-Control-Allow-Headers','Content-Type')
         self.end_headers();self.wfile.write(payload)
     def do_GET(self):
-        if self.path=='/health': self.reply(200,{'status':'ok','version':'V013'})
+        if self.path=='/health': self.reply(200,{'status':'ok','version':'V014'})
         else: self.reply(404,{'error':'Introuvable.'})
     def do_OPTIONS(self): self.reply(204 if self.headers.get('Origin')==ORIGIN and self.path in ROUTES else 403)
     def do_POST(self):
         try:
-            if self.headers.get('Origin')!=ORIGIN: raise Problem('Origine non autorisée.',403)
+            if self.path=='/ha/push':
+                if self.headers.get('Origin') is not None: raise Problem('Origine non autorisée.',403)
+            elif self.headers.get('Origin')!=ORIGIN: raise Problem('Origine non autorisée.',403)
             if self.path not in ROUTES: raise Problem('Introuvable.',404)
             if self.headers.get('Content-Type','').split(';')[0]!='application/json': raise Problem('Format incorrect.',415)
             n=int(self.headers.get('Content-Length','0'))
@@ -292,6 +372,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     refresh_selftest()
+    ha_selftest()
     cipher()
     if len(os.environ.get('EM_SETUP_CODE',''))<20: raise SystemExit('EM_SETUP_CODE absent')
     ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','10000'))),Handler).serve_forever()
